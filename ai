@@ -1,0 +1,160 @@
+#!/usr/bin/python3 -I
+"""Desktop assistant that answers in the terminal.
+
+ai <request>      ask; continues this terminal's last request if it was under 10 minutes ago
+ai -n <request>   ask, starting fresh
+ai -c <request>   ask, continuing this terminal's last request however old
+ai                open a full Claude chat instead (ai -c: reopen the last chat in this folder)
+
+Rules: ~/.config/ai-shell/   Another model: AI_MODEL=opus ai ...
+"""
+import json, os, subprocess, sys, time
+
+CONF = os.path.expanduser("~/.config/ai-shell")
+CONTINUE_SECONDS = 600
+INLINE = """
+Your reply is printed straight into the user's terminal, not in a chat window. Write short plain text: no markdown headings, tables, bold or code fences; put commands on their own line. The user can answer you with their next request."""
+
+
+def clean(text):
+    """Drop control characters, so that nothing shown can move the cursor or hide text."""
+    return "".join(c for c in str(text) if c in "\n\t" or (c.isprintable()))
+
+
+def show(text, style=""):
+    if sys.stdout.isatty():
+        print("\r\033[K" + (f"\033[{style}m{text}\033[0m" if style else text), flush=True)
+    else:
+        print(text, flush=True)
+
+
+def busy():
+    if sys.stdout.isatty():
+        print("\033[2mworking...\033[0m", end="", flush=True)
+
+
+def describe(tool, data):
+    return clean(data.get("command") or data.get("file_path") or json.dumps(data, ensure_ascii=False))
+
+
+def approve(tool, data):
+    show(f"{tool} wants to run:" if tool == "Bash" else f"{tool}:", "33")
+    show("  " + describe(tool, data).replace("\n", "\n  "))
+    if tool != "Bash":
+        for key in ("old_string", "new_string", "content"):
+            if key in data:
+                show(f"  {key}: " + clean(data[key])[:1500].replace("\n", "\n    "), "2")
+    try:
+        with open("/dev/tty", "r+b", buffering=0) as tty:
+            tty.write(b"\033[33mAllow? [y]es / [N]o / [a]ll for this request: \033[0m")
+            return tty.readline().decode(errors="replace").strip().lower()[:1]
+    except OSError:
+        return "n"
+
+
+def state_file():
+    try:
+        name = os.ttyname(0).strip("/").replace("/", "-")
+    except OSError:
+        return None
+    folder = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache"), "ai-shell")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    return os.path.join(folder, name)
+
+
+def last_session(path, any_age):
+    try:
+        with open(path) as f:
+            saved = json.load(f)
+        fresh = any_age or time.time() - saved["time"] < CONTINUE_SECONDS
+        return saved["id"] if fresh and saved["cwd"] == os.getcwd() else None
+    except (OSError, TypeError, ValueError, KeyError):
+        return None
+
+
+def main():
+    args, mode = sys.argv[1:], ""
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if args and args[0] in ("-n", "-c"):
+        mode = args.pop(0)
+    with open(f"{CONF}/prompt.md") as f:
+        prompt = f.read()
+    cmd = ["claude", "--model", os.environ.get("AI_MODEL", "sonnet"), "--permission-mode", "default",
+           "--settings", f"{CONF}/settings.json"]
+    if not args:
+        os.execvp("claude", cmd + ["--append-system-prompt", prompt] + (["--continue"] if mode == "-c" else []))
+
+    cmd += ["-p", "--append-system-prompt", prompt + INLINE, "--verbose",
+            "--input-format", "stream-json", "--output-format", "stream-json",
+            "--permission-prompt-tool", "stdio", "--setting-sources", "user",
+            "--strict-mcp-config", "--disallowedTools=AskUserQuestion"]
+    state = state_file()
+    session = None if mode == "-n" else last_session(state, mode == "-c")
+    if session:
+        cmd += ["--resume", session]
+    elif mode == "-c":
+        show("(no earlier request from this terminal in this folder; starting fresh)", "2")
+
+    child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def send(message):
+        child.stdin.write(json.dumps(message) + "\n")
+        child.stdin.flush()
+
+    allow_all, code = False, 1
+    try:
+        send({"type": "user", "message": {"role": "user", "content": " ".join(args)}})
+        busy()
+        for line in child.stdout:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            kind = event.get("type")
+            if kind == "assistant":
+                for block in event["message"]["content"]:
+                    if block["type"] == "text" and block["text"].strip():
+                        show(clean(block["text"].strip()))
+                        busy()
+                    elif block["type"] == "tool_use":
+                        show("> " + describe(block["name"], block["input"]).split("\n")[0][:160], "2")
+                        busy()
+            elif kind == "control_request" and event["request"].get("subtype") == "can_use_tool":
+                request = event["request"]
+                answer = "y" if allow_all else approve(request["tool_name"], request["input"])
+                allow_all = allow_all or answer == "a"
+                if answer in ("y", "a"):
+                    reply = {"behavior": "allow", "updatedInput": request["input"]}
+                else:
+                    reply = {"behavior": "deny", "message": "The user said no. Do not try another way; stop and say what was not done."}
+                send({"type": "control_response", "response": {
+                    "subtype": "success", "request_id": event["request_id"], "response": reply}})
+                busy()
+            elif kind == "result":
+                code = 1 if event.get("is_error") else 0
+                if code:
+                    show(clean(event.get("result") or event.get("errors") or event.get("subtype")), "31")
+                elif state:
+                    with open(state, "w") as f:
+                        json.dump({"id": event["session_id"], "cwd": os.getcwd(), "time": time.time()}, f)
+                break
+        child.stdin.close()
+        child.wait(timeout=10)
+    except KeyboardInterrupt:
+        show("(stopped)", "2")
+        code = 130
+    except BrokenPipeError:
+        pass
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        if sys.stdout.isatty():
+            print("\r\033[K", end="", flush=True)
+    return code
+
+
+sys.exit(main())

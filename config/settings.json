@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(apt search *)", "Bash(apt show *)", "Bash(apt list *)", "Bash(apt-cache *)",
+      "Bash(flatpak search *)", "Bash(flatpak list *)", "Bash(flatpak info *)",
+      "Bash(lpstat *)", "Bash(identify *)"
+    ],
+    "ask": [
+      "Edit", "Write",
+      "Bash(pkexec *)", "Bash(sudo *)", "Bash(rm *)", "Bash(dd *)",
+      "Bash(bash *)", "Bash(source *)", "Bash(python *)", "Bash(python3 *)",
+      "Bash(pip *)", "Bash(uv *)", "Bash(gradle *)",
+      "Bash(find * -delete*)", "Bash(find * -exec*)", "Bash(find * -ok*)"
+    ]
+  }
+}
