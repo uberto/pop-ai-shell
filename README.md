@@ -58,3 +58,7 @@ Only the full chat asks whether you trust a folder. To trust everything under yo
 ## Uninstall
 
 Delete `~/.local/bin/ai` and `~/.config/ai-shell/`, and remove the `ai` block from `~/.bash_aliases`.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
